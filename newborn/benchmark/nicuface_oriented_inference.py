@@ -4,7 +4,9 @@ Requires a local clone of https://github.com/deepcam-cn/yolov5-face and the
 separate FaceOrientation and NICUface-Y5F checkpoints linked from
 https://github.com/GreenCUBIC/NICUface. No training or ground-truth labels are
 used. Output TXT files contain ``score x1 y1 x2 y2`` in original-image pixels,
-which is the ``aabb-first`` format consumed by evaluate_sota.py.
+which is the ``aabb-first`` format consumed by evaluate_sota.py. Annotated
+images are saved separately in ``images/``; their display confidence threshold
+does not filter the scored TXT predictions.
 
 The upstream orientation procedure tests 0, 90, 180 and 270 degrees, then
 selects the highest-confidence face whose nose-to-eye-line angle indicates an
@@ -27,6 +29,7 @@ import torch
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 ROTATIONS = (0, 90, 180, 270)  # counterclockwise, as in NICUface
+PAPER_NICU_YELLOW_BGR = (0, 255, 255)
 
 
 def rotated_image(image: np.ndarray, rotation: int) -> np.ndarray:
@@ -57,6 +60,19 @@ def original_box(box: np.ndarray, rotation: int, width: int, height: int) -> np.
     a[[0, 2]] = np.clip(a[[0, 2]], 0, width)
     a[[1, 3]] = np.clip(a[[1, 3]], 0, height)
     return a
+
+
+def draw_box(image: np.ndarray, box: np.ndarray, thickness: int) -> None:
+    """Draw a paper-yellow AABB on the original image, in place."""
+    height, width = image.shape[:2]
+    x1, y1, x2, y2 = np.rint(box).astype(int)
+    cv2.rectangle(
+        image,
+        (int(np.clip(x1, 0, width - 1)), int(np.clip(y1, 0, height - 1))),
+        (int(np.clip(x2, 0, width - 1)), int(np.clip(y2, 0, height - 1))),
+        PAPER_NICU_YELLOW_BGR,
+        thickness=thickness,
+    )
 
 
 def nela_degrees(landmarks: np.ndarray) -> float | None:
@@ -168,6 +184,9 @@ def parse_args(argv=None):
     parser.add_argument("--detector-conf", type=float, default=0.01,
                         help="Low export floor for PR/AP; same as your other SOTA predictions")
     parser.add_argument("--detector-nms-iou", type=float, default=0.5)
+    parser.add_argument("--visualization-conf", type=float, default=0.5,
+                        help="Only boxes at or above this score are drawn; TXT keeps all")
+    parser.add_argument("--box-thickness", type=int, default=2)
     parser.add_argument("--save-oriented-images", action="store_true")
     parser.add_argument("--limit", type=int, help="Process only the first N images for a smoke test")
     return parser.parse_args(argv)
@@ -175,6 +194,10 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    if not 0 <= args.visualization_conf <= 1:
+        raise ValueError("--visualization-conf must be between 0 and 1")
+    if args.box_thickness < 1:
+        raise ValueError("--box-thickness must be positive")
     for path in (args.images_dir, args.yolo_repo):
         if not path.is_dir():
             raise FileNotFoundError(path)
@@ -199,6 +222,8 @@ def main(argv=None):
             "to avoid mixing runs"
         )
     labels_dir.mkdir(parents=True, exist_ok=True)
+    images_dir = args.output_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else torch.device(args.device)
     upstream = load_upstream(args.yolo_repo)
     attempt_load = upstream[0]
@@ -210,7 +235,7 @@ def main(argv=None):
 
     log_path = args.output_dir / "orientations.csv"
     fields = ["image", "rotation_ccw_deg", "orientation_score", "nela_deg", "fallback_to_zero",
-              "detections"] + [f"score_{r}" for r in ROTATIONS] + [f"nela_{r}" for r in ROTATIONS]
+              "detections", "visualized_boxes"] + [f"score_{r}" for r in ROTATIONS] + [f"nela_{r}" for r in ROTATIONS]
     with log_path.open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
@@ -232,6 +257,8 @@ def main(argv=None):
                 orientation_model=False,
             )
             rows = []
+            annotated = original.copy()
+            visualized_boxes = 0
             for detection in detections:
                 score = float(detection[4])
                 if not np.isfinite(score) or score < 0 or score > 1:
@@ -240,9 +267,14 @@ def main(argv=None):
                 if box[2] <= box[0] or box[3] <= box[1]:
                     continue
                 rows.append(f"{score:.8f} " + " ".join(f"{v:.3f}" for v in box))
+                if score >= args.visualization_conf:
+                    draw_box(annotated, box, args.box_thickness)
+                    visualized_boxes += 1
             (labels_dir / f"{image_path.stem}.txt").write_text(
                 "\n".join(rows) + ("\n" if rows else "")
             )
+            if not cv2.imwrite(str(images_dir / image_path.name), annotated):
+                raise OSError(f"Failed to save annotated image: {image_path.name}")
             record = {
                 "image": image_path.name,
                 "rotation_ccw_deg": rotation,
@@ -250,6 +282,7 @@ def main(argv=None):
                 "nela_deg": "" if nela is None else f"{nela:.3f}",
                 "fallback_to_zero": int(fallback),
                 "detections": len(rows),
+                "visualized_boxes": visualized_boxes,
             }
             for candidate_rotation, confidence, candidate_angle in candidates:
                 record[f"score_{candidate_rotation}"] = f"{confidence:.8f}"
@@ -258,8 +291,9 @@ def main(argv=None):
                 )
             writer.writerow(record)
             handle.flush()
-            print(f"[{index}/{len(images)}] {image_path.name}: {rotation} deg, {len(rows)} boxes", flush=True)
-    print(f"Predictions: {labels_dir}\nOrientation audit: {log_path}")
+            print(f"[{index}/{len(images)}] {image_path.name}: {rotation} deg, "
+                  f"{len(rows)} predictions, {visualized_boxes} drawn", flush=True)
+    print(f"Predictions: {labels_dir}\nAnnotated images: {images_dir}\nOrientation audit: {log_path}")
 
 
 if __name__ == "__main__":

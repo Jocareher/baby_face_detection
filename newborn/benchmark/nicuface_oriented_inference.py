@@ -122,6 +122,9 @@ def infer(
     if detections.shape[1] < 15:
         raise ValueError("YOLO5Face NMS did not return five facial landmarks")
     if not orientation_model:
+        # Upstream scale_coords updates the box tensor in place. NMS ran under
+        # inference_mode, so clone outside that context to obtain a normal tensor.
+        detections = detections.clone()
         detections[:, :4] = scale_coords(tensor.shape[2:], detections[:, :4], image.shape)
     return detections.detach().cpu().numpy()
 

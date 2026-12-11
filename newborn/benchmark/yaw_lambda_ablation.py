@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from datetime import datetime
 import json
 import math
 import subprocess
@@ -330,6 +331,8 @@ def parse_args():
     parser.add_argument("--eval_batch_size", type=int)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--eval-only", action="store_true")
+    parser.add_argument("--retry-incomplete", action="store_true",
+                        help="Archive an unfinished run directory, then retrain it.")
     args, extra = parser.parse_known_args()
     for token in extra:
         if token.split("=")[0] in CONTROLLED:
@@ -340,6 +343,8 @@ def parse_args():
         parser.error("Epochs must be positive and weights non-negative")
     if len(set(args.values)) != len(args.values):
         parser.error("Duplicate lambda values")
+    if args.eval_only and args.retry_incomplete:
+        parser.error("--eval-only and --retry-incomplete cannot be combined")
     if not args.run_prefix.replace("_", "").replace("-", "").isalnum():
         parser.error("run_prefix may contain letters, numbers, underscores, and hyphens")
     return args, extra
@@ -370,7 +375,14 @@ def main():
                     raise RuntimeError(f"Run {name} has different saved training arguments; use a new --run_prefix")
             if not args.eval_only and not marker.exists():
                 if run_dir.exists():
-                    raise RuntimeError(f"Existing incomplete run: {run_dir}; inspect it before rerunning")
+                    if not args.retry_incomplete:
+                        raise RuntimeError(
+                            f"Existing incomplete run: {run_dir}; pass --retry-incomplete "
+                            "to archive it and retrain")
+                    suffix = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                    archive = runs_dir / f"{name}_incomplete_{suffix}"
+                    run_dir.rename(archive)
+                    print(f"Archived incomplete run: {archive}", flush=True)
                 subprocess.run(command, cwd=ROOT, check=True)
                 marker.write_text(json.dumps({"command": command}, indent=2))
             if not (run_dir / "checkpoint.pt").is_file():

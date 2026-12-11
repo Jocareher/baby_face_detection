@@ -693,8 +693,10 @@ class MultiTaskLoss(nn.Module):
                         reduction="none",
                     ).view(-1)
                 _, hard_order = per_neg_loss.sort(descending=True)
+                # The ratio can be a float (the default is 3.0); tensor slices
+                # require an integer index. Truncate only after applying it.
                 num_hard = max(
-                    1, min(hard_order.numel(), num_pos_1 * self.neg_samples_ratio)
+                    1, min(hard_order.numel(), int(num_pos_1 * self.neg_samples_ratio))
                 )
                 hard_neg_idx = neg_idx_1[hard_order[:num_hard]]
                 sel_idx_1 = torch.cat([pos_idx_1, hard_neg_idx], dim=0)

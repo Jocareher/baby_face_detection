@@ -301,6 +301,7 @@ def infer_with_rotated_nms(
     class_thres: float = 0.60,
     pre_nms_topk: int = 500,
     max_det: int = 300,
+    ranking_mode: str = "combined",
 ) -> List[Dict[str, torch.Tensor]]:
     """
     Performs single-pass OBB detection with Non-Maximum Suppression (NMS).
@@ -386,8 +387,14 @@ def infer_with_rotated_nms(
             continue
 
         # === STAGE 2: Top-K filtering before NMS ===
-        # Use face * orientation confidence as NMS ranking score
-        score_nms_all = face_prob[b] * orient_conf[b] * child_prob[b]
+        # A face-only ranking permits head-specific ablations without allowing
+        # an untrained yaw head to alter the candidate boxes or NMS order.
+        if ranking_mode == "combined":
+            score_nms_all = face_prob[b] * orient_conf[b] * child_prob[b]
+        elif ranking_mode == "face_only":
+            score_nms_all = face_prob[b]
+        else:
+            raise ValueError(f"Unknown ranking_mode: {ranking_mode}")
         topk_k = min(pre_nms_topk, idx.numel())
         topk_local = score_nms_all[idx].topk(topk_k).indices
         sel = idx[topk_local]  # Final anchor indices selected for NMS
@@ -1088,6 +1095,7 @@ def val_step(
     baby_thres: float = 0.25,
     iou_thres: float = 0.5,
     class_thres: float = 0.6,
+    compute_map: bool = True,
 ) -> Tuple[float, float, float, float, float, float, float, float]:
     """
     Runs one full evaluation loop on the validation dataset, computing predictions, losses, and rotated mAP.
@@ -1157,7 +1165,7 @@ def val_step(
                 baby_thres=baby_thres,
                 iou_thres=iou_thres,
                 class_thres=class_thres,
-            )
+            ) if compute_map else []
 
             # Accumulate predictions and ground truths for each image in the batch
             for b, out in enumerate(outputs):
@@ -1230,7 +1238,7 @@ def val_step(
         all_gt_labels,
         iou_thr=iou_thres,
         num_classes=5,
-    )
+    ) if compute_map else float("nan")
 
     return (
         avg_loss,
@@ -1273,6 +1281,7 @@ def train(
     anchors_cache_path: Optional[Union[str, Path]] = None,
     inference_preview: Optional[Union[str, Path]] = None,
     show_every_epoch: int = 5,
+    compute_val_map: bool = True,
 ) -> Dict[str, List[float]]:
     """
     Trains the model and optionally records metrics.
@@ -1477,6 +1486,7 @@ def train(
                 iou_thres=iou_thres,
                 class_thres=class_thres,
                 baby_thres=baby_thres,
+                compute_map=compute_val_map,
             )
 
             # Update scheduler if applicable

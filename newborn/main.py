@@ -316,6 +316,12 @@ def parse_args():
         default=config.RUN_NAME,
         help=f"Weights & Biases run name.",
     )
+    parser.add_argument("--seed", type=int, default=42, help="Random seed.")
+    parser.add_argument("--skip_compile", action="store_true", help="Skip torch.compile on CUDA.")
+    parser.add_argument("--skip_inference", action="store_true", help="Skip the final inference stage.")
+    parser.add_argument("--skip_val_map", action="store_true", help="Skip thresholded validation mAP during training.")
+    parser.add_argument("--show_every_epoch", type=int, default=5,
+                        help="Frequency of qualitative validation previews.")
 
     # Inference
     parser.add_argument(
@@ -401,7 +407,7 @@ def main():
     # 0. Reproducibility
     # ------------------------------------------------------------------------
     # Set random seed for reproducibility
-    set_seed(42)
+    set_seed(args.seed)
 
     # ------------------------------------------------------------------------
     # I. Output directory structure
@@ -546,7 +552,7 @@ def main():
         batch_sampler, info = make_stratified_batch_sampler(
             train_dataset,
             batch_size=args.batch_size,
-            seed=42,
+            seed=args.seed,
             replacement=True,
             drop_last=True,
         )
@@ -628,7 +634,7 @@ def main():
         )
 
     # Compile the model if using CUDA and PyTorch 2.0 or later
-    if device.type == "cuda":
+    if device.type == "cuda" and not args.skip_compile:
         print("[INFO] Compiling model with torch.compile...")
         model = torch.compile(
             model
@@ -701,9 +707,15 @@ def main():
         anchor_preview_path=anchor_preview_path,
         anchors_cache_path=anchor_cache_path,
         inference_preview=inference_preview,
+        show_every_epoch=args.show_every_epoch,
+        compute_val_map=not args.skip_val_map,
     )
 
     print("\n[INFO] Training completed!")
+
+    if args.skip_inference:
+        print("[INFO] Skipping final inference (--skip_inference).")
+        return
 
     # ------------------------------------------------------------------------
     # VI. Inference

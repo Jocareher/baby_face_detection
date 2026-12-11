@@ -1,10 +1,10 @@
-"""Train and evaluate a short validation-only yaw-loss weight ablation.
+"""Train a short yaw-loss weight ablation and evaluate validation and test.
 
 Default sweep: lambda_cls = 0, 0.01, 0.1, 0.5, 1.0; 20 epochs each,
 with patience 40. All other loss weights are fixed at 1.0. The remaining
 settings match the supplied lambda_obb_8 configuration, including a hard
-negative ratio of 5. The 1.0 run is a same-budget control. Only the validation
-split is evaluated; no test split is read by this script.
+negative ratio of 5. The 1.0 run is a same-budget control. Checkpoints are
+selected during training using validation only; test is evaluated afterward.
 The Figure 5-style plot uses the original final-detection evaluation protocol;
 the face-only NMS diagnostics are also retained in the per-run JSON/CSV.
 
@@ -107,21 +107,31 @@ def summarize_matches(counters: dict) -> dict:
 
 
 def figure5_metrics(results: dict) -> dict:
-    """Four head measures from the manuscript's final-detection evaluator."""
-    yaw_f1 = [counts_to_prf(**results["stats"][c])["f1"] for c in range(5)]
-    child_f1 = counts_to_prf(**results["child_stats"])["f1"]
+    """Per-head measures from the manuscript's final-detection evaluator."""
+    yaw_rows = [counts_to_prf(**results["stats"][c]) for c in range(5)]
+    child = counts_to_prf(**results["child_stats"])
     errors = [error for values in results["angle_errs"].values() for error in values]
+    ious = [iou for values in results["iou_errs"].values() for iou in values]
     return {
+        "face_precision": float(results["loc_precision"]),
+        "face_recall": float(results["loc_recall"]),
         "face_f1": float(results["loc_f1"]),
-        "baby_f1": child_f1,
-        "yaw_macro_f1": sum(yaw_f1) / len(yaw_f1),
+        "baby_precision": child["precision"],
+        "baby_recall": child["recall"],
+        "baby_f1": child["f1"],
+        "yaw_macro_precision": sum(r["precision"] for r in yaw_rows) / 5,
+        "yaw_macro_recall": sum(r["recall"] for r in yaw_rows) / 5,
+        "yaw_macro_f1": sum(r["f1"] for r in yaw_rows) / 5,
+        "yaw_per_class": yaw_rows,
+        "obb_mean_prob_iou": sum(ious) / len(ious) if ious else None,
+        "matched_boxes": len(ious),
         "angular_mae_deg": sum(errors) / len(errors) if errors else None,
         "matched_angles": len(errors),
     }
 
 
-def plot_figure5_left(rows: list[dict], output_stem: Path) -> None:
-    """Plot validation head F1 and angular MAE against lambda_yaw."""
+def plot_figure5_left(rows: list[dict], output_stem: Path, split: str) -> None:
+    """Plot head F1 and angular MAE against lambda_yaw for one split."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -159,7 +169,7 @@ def plot_figure5_left(rows: list[dict], output_stem: Path) -> None:
     handles1, labels1 = ax.get_legend_handles_labels()
     handles2, labels2 = ax2.get_legend_handles_labels()
     ax.legend(handles1 + handles2, labels1 + labels2, loc="best", frameon=False)
-    ax.set_title(r"Heads F1 score vs $\lambda_{\mathrm{yaw}}$")
+    ax.set_title(r"Heads F1 score vs $\lambda_{\mathrm{yaw}}$" + f" ({split})")
     fig.tight_layout()
     fig.savefig(output_stem.with_suffix(".pdf"), bbox_inches="tight")
     fig.savefig(output_stem.with_suffix(".png"), dpi=300, bbox_inches="tight")
@@ -187,8 +197,9 @@ def match_one_image(pred_boxes, pred_scores, gt_boxes, match_iou):
     return pairs
 
 
-def evaluate_checkpoint(run_dir: Path, face_threshold: float, baby_threshold: float,
-                        nms_iou: float, match_iou: float, batch_size: int | None) -> dict:
+def evaluate_checkpoint(run_dir: Path, split: str, face_threshold: float,
+                        baby_threshold: float, nms_iou: float, match_iou: float,
+                        batch_size: int | None) -> dict:
     # Import heavy training dependencies only after CLI parsing, so --help and
     # --dry-run work on machines without the GPU environment.
     import torch
@@ -215,7 +226,7 @@ def evaluate_checkpoint(run_dir: Path, face_threshold: float, baby_threshold: fl
     mean, std = ((config.MEAN, config.STD) if cfg["backbone_mode"] == "train_all"
                  else (config.IMAGENET_MEAN, config.IMAGENET_STD))
     transform = config.get_val_transform(tuple(cfg["img_size"]), mean=mean, std=std)
-    dataset = BabyFacesDataset(cfg["root_dir"], split="val", transform=transform)
+    dataset = BabyFacesDataset(cfg["root_dir"], split=split, transform=transform)
     loader = DataLoader(dataset, batch_size=batch_size or cfg["batch_size"],
                         shuffle=False, collate_fn=custom_collate, num_workers=4,
                         pin_memory=device.type == "cuda")
@@ -324,8 +335,8 @@ def evaluate_checkpoint(run_dir: Path, face_threshold: float, baby_threshold: fl
         class_thres=cfg["class_thres"], baby_thres=cfg["baby_thres"],
         device=device, labels_map=labels_map,
     )
-    return {"split": "val", "lambda_cls": cfg["lambda_cls"],
-            "epochs_budget": cfg["epochs"], "raw_val_losses": raw_losses,
+    return {"split": split, "lambda_cls": cfg["lambda_cls"],
+            "epochs_budget": cfg["epochs"], "raw_losses": raw_losses,
             "evaluation": summarize_matches(counters),
             "figure5_metrics": figure5_metrics(manuscript),
             "protocol": {"box_match": "ProbIoU one-to-one", "match_iou": match_iou,
@@ -335,7 +346,7 @@ def evaluate_checkpoint(run_dir: Path, face_threshold: float, baby_threshold: fl
                          "yaw_threshold": None},
             "figure5_protocol": {
                 "evaluator": "engine.inference.run_evaluation",
-                "split": "val", "face_threshold": cfg["face_thres"],
+                "split": split, "face_threshold": cfg["face_thres"],
                 "baby_threshold": cfg["baby_thres"],
                 "yaw_threshold": cfg["class_thres"],
                 "nms_and_match_iou": cfg["iou_thres"],
@@ -357,6 +368,9 @@ def parse_args():
     parser.add_argument("--nms_iou", type=float, default=0.3)
     parser.add_argument("--match_iou", type=float, default=0.5)
     parser.add_argument("--eval_batch_size", type=int)
+    parser.add_argument("--splits", nargs="+", choices=("val", "test"),
+                        default=["val", "test"],
+                        help="Splits to evaluate after training (default: val test).")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--retry-incomplete", action="store_true",
@@ -371,6 +385,8 @@ def parse_args():
         parser.error("Epochs/patience must be positive and weights non-negative")
     if len(set(args.values)) != len(args.values):
         parser.error("Duplicate lambda values")
+    if len(set(args.splits)) != len(args.splits):
+        parser.error("Duplicate evaluation split")
     if args.eval_only and args.retry_incomplete:
         parser.error("--eval-only and --retry-incomplete cannot be combined")
     if not args.run_prefix.replace("_", "").replace("-", "").isalnum():
@@ -378,10 +394,42 @@ def parse_args():
     return args, extra
 
 
+def result_row(value: float, seed: int, name: str, result: dict) -> dict:
+    """One flat row with all head metrics and independent diagnostics."""
+    ev = result["evaluation"]
+    head = result["figure5_metrics"]
+    return {
+        "split": result["split"], "lambda_cls": value, "seed": seed,
+        "run_name": name,
+        **{f"head_{key}": val for key, val in head.items()
+           if key != "yaw_per_class"},
+        "diagnostic_face_f1": ev["face_localization"]["f1"],
+        "diagnostic_infant_f1": ev["infant_detection"]["f1"],
+        "diagnostic_yaw_conditional_accuracy": ev["yaw_conditional_accuracy"],
+        "diagnostic_yaw_conditional_macro_f1": ev["yaw_conditional_macro_f1"],
+        "diagnostic_yaw_end_to_end_macro_f1": ev["yaw_end_to_end_macro_f1"],
+        "diagnostic_angle_mae_deg": ev["angle_mae_deg_matched_infants"],
+        "diagnostic_mean_prob_iou": ev["mean_prob_iou_matched_infants"],
+        **{f"{result['split']}_{key}_loss": val
+           for key, val in result["raw_losses"].items()},
+    }
+
+
+def write_csv(path: Path, rows: list[dict]) -> None:
+    if not rows:
+        return
+    path.parent.mkdir(exist_ok=True)
+    with path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def main():
     args, extra = parse_args()
     runs_dir = ROOT / "runs"
-    summary = []
+    by_split = {split: [] for split in args.splits}
+    yaw_by_split = {split: [] for split in args.splits}
     for value in args.values:
         for seed in args.seeds:
             name = f"{args.run_prefix}_cls{slug(value)}_seed{seed}"
@@ -414,53 +462,54 @@ def main():
                 marker.write_text(json.dumps({"command": command}, indent=2))
             if not (run_dir / "checkpoint.pt").is_file():
                 raise FileNotFoundError(run_dir / "checkpoint.pt")
-            result_path = run_dir / "yaw_lambda_validation.json"
-            result = evaluate_checkpoint(run_dir, args.face_threshold,
-                                         args.baby_threshold, args.nms_iou,
-                                         args.match_iou, args.eval_batch_size)
-            result_path.write_text(json.dumps(result, indent=2))
-            ev = result["evaluation"]
-            fig5 = result["figure5_metrics"]
-            row = {"lambda_cls": value, "seed": seed, "run_name": name,
-                   "figure5_face_f1": fig5["face_f1"],
-                   "figure5_baby_f1": fig5["baby_f1"],
-                   "figure5_yaw_macro_f1": fig5["yaw_macro_f1"],
-                   "figure5_angular_mae_deg": fig5["angular_mae_deg"],
-                   "figure5_matched_angles": fig5["matched_angles"],
-                   "face_f1": ev["face_localization"]["f1"],
-                   "infant_f1": ev["infant_detection"]["f1"],
-                   "yaw_conditional_accuracy": ev["yaw_conditional_accuracy"],
-                   "yaw_conditional_macro_f1": ev["yaw_conditional_macro_f1"],
-                   "yaw_end_to_end_macro_f1": ev["yaw_end_to_end_macro_f1"],
-                   "angle_mae_deg": ev["angle_mae_deg_matched_infants"],
-                   "mean_prob_iou": ev["mean_prob_iou_matched_infants"],
-                   **{f"val_{k}_loss": v for k, v in result["raw_val_losses"].items()}}
-            summary.append(row)
-            print(json.dumps(row, indent=2), flush=True)
-            runs_dir.mkdir(exist_ok=True)
-            with (runs_dir / f"{args.run_prefix}_summary.csv").open("w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=list(summary[0]))
-                writer.writeheader(); writer.writerows(summary)
+            for split in args.splits:
+                result = evaluate_checkpoint(
+                    run_dir, split, args.face_threshold, args.baby_threshold,
+                    args.nms_iou, args.match_iou, args.eval_batch_size)
+                result_path = run_dir / f"yaw_lambda_{split}.json"
+                result_path.write_text(json.dumps(result, indent=2))
+                row = result_row(value, seed, name, result)
+                by_split[split].append(row)
+                for class_id, class_metrics in enumerate(
+                        result["figure5_metrics"]["yaw_per_class"]):
+                    yaw_by_split[split].append({
+                        "split": split, "lambda_cls": value, "seed": seed,
+                        "run_name": name, "yaw_class": class_id,
+                        "class_name": ("Leftside", "3/4 Leftside", "Frontal",
+                                       "3/4 Rightside", "Rightside")[class_id],
+                        **class_metrics,
+                    })
+                print(json.dumps(row, indent=2), flush=True)
+                write_csv(runs_dir / f"{args.run_prefix}_{split}_head_metrics.csv",
+                          by_split[split])
+                write_csv(runs_dir / f"{args.run_prefix}_{split}_yaw_per_class.csv",
+                          yaw_by_split[split])
     if not args.dry_run:
-        print(f"Summary: {runs_dir / f'{args.run_prefix}_summary.csv'}")
-        if summary:
+        for split, rows in by_split.items():
+            if not rows:
+                continue
             figure_rows = [
                 {"lambda_yaw": row["lambda_cls"], "seed": row["seed"],
-                 "Face F1": row["figure5_face_f1"],
-                 "Baby F1": row["figure5_baby_f1"],
-                 "Yaw F1": row["figure5_yaw_macro_f1"],
-                 "Angular Error (MAE, deg)": row["figure5_angular_mae_deg"]}
-                for row in summary
+                 "Face F1": row["head_face_f1"],
+                 "Baby F1": row["head_baby_f1"],
+                 "Yaw F1": row["head_yaw_macro_f1"],
+                 "Angular Error (MAE, deg)": row["head_angular_mae_deg"]}
+                for row in rows
             ]
-            figure_csv = runs_dir / f"{args.run_prefix}_figure5_metrics.csv"
-            with figure_csv.open("w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=list(figure_rows[0]))
-                writer.writeheader()
-                writer.writerows(figure_rows)
-            stem = runs_dir / f"{args.run_prefix}_figure5_left"
-            plot_figure5_left(summary, stem)
-            print(f"Figure 5 metrics: {figure_csv}")
-            print(f"Figure: {stem}.pdf and {stem}.png")
+            figure_csv = runs_dir / f"{args.run_prefix}_{split}_figure5_metrics.csv"
+            write_csv(figure_csv, figure_rows)
+            stem = runs_dir / f"{args.run_prefix}_{split}_figure5_left"
+            plot_rows = [
+                {"lambda_cls": row["lambda_cls"],
+                 "figure5_face_f1": row["head_face_f1"],
+                 "figure5_baby_f1": row["head_baby_f1"],
+                 "figure5_yaw_macro_f1": row["head_yaw_macro_f1"],
+                 "figure5_angular_mae_deg": row["head_angular_mae_deg"]}
+                for row in rows
+            ]
+            plot_figure5_left(plot_rows, stem, split)
+            print(f"{split} metrics: {runs_dir / f'{args.run_prefix}_{split}_head_metrics.csv'}")
+            print(f"{split} figure: {stem}.pdf and {stem}.png")
 
 
 if __name__ == "__main__":

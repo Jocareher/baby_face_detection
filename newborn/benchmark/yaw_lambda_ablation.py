@@ -1,16 +1,19 @@
 """Train and evaluate a short validation-only yaw-loss weight ablation.
 
-Default sweep: lambda_cls = 0, 0.01, 0.1, 0.5, 1.0; 20 epochs each.
-The 1.0 run is a same-budget control. No test split is read by this script.
+Default sweep: lambda_cls = 0, 0.01, 0.1, 0.5, 1.0; 100 epochs each,
+with patience 40. All other loss weights are fixed at 1.0. The remaining
+settings match the supplied lambda_obb_8 configuration, including a hard
+negative ratio of 5. The 1.0 run is a same-budget control. Only the validation
+split is evaluated; no test split is read by this script.
 The Figure 5-style plot uses the original final-detection evaluation protocol;
 the face-only NMS diagnostics are also retained in the per-run JSON/CSV.
 
 Example:
     python benchmark/yaw_lambda_ablation.py \
-        --root_dir /path/to/obbabyface_v2 --run_prefix yaw20 \
-        --sampler weighted --backbone_mode train_all
+        --root_dir /path/to/obbabyface_v2 \
+        --run_prefix yaw_lambda_profile_100ep --retry-incomplete
 
-Unknown arguments are forwarded to main.py, except sweep-controlled flags.
+Unknown arguments are forwarded to main.py, except profile-controlled flags.
 Use --dry-run to inspect every command without training.
 """
 
@@ -32,10 +35,34 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 VALUES = (0.0, 0.01, 0.1, 0.5, 1.0)
+FIXED_TRAIN_ARGS = (
+    "--alpha", "1.6", "1.2", "1.0", "1.2", "1.6",
+    "--baby_thres", "0.5", "--backbone", "densenet121",
+    "--backbone_mode", "train_all", "--batch_size", "16",
+    "--bin_deg", "10.0", "--class_thres", "0.6",
+    "--clip_value", "1.0", "--cls_loss_type", "ls",
+    "--equalize_angle_bins", "--equalize_strategy", "uniform",
+    "--face_pos_weight", "2.0", "--face_thres", "0.5",
+    "--gamma", "2.0", "--grad_clip_mode", "Norm",
+    "--grid_cols", "3", "--grid_rows", "3", "--img_size", "640", "640",
+    "--iou_thres", "0.3", "--lambda_child", "1.0",
+    "--lambda_face", "1.0", "--lambda_obb", "1.0",
+    "--lambda_rect", "1.0", "--lambda_rot", "1.0",
+    "--lr", "0.0003", "--max_rotate", "180.0",
+    "--neg_iou_thr_1", "0.4", "--neg_iou_thr_2", "0.4",
+    "--neg_samples_ratio", "5", "--obb_loss_type", "l1",
+    "--optimizer", "ADAMW", "--out_channel", "128",
+    "--pos_iou_thr_1", "0.6", "--pos_iou_thr_2", "0.5",
+    "--project", "RetinaBabyFace", "--record_metrics",
+    "--rot_loss_type", "vector", "--sampler", "weighted",
+    "--scheduler", "Cosine", "--use_augmentation",
+    "--use_pretrained", "--weight_decay", "0.0001",
+)
 CONTROLLED = {
     "--root_dir", "--run_name", "--lambda_cls", "--epochs", "--patience",
     "--seed", "--skip_compile", "--skip_inference", "--skip_val_map",
-    "--show_every_epoch", "--split",
+    "--show_every_epoch", "--split", "--no_augmentation",
+    *(token for token in FIXED_TRAIN_ARGS if token.startswith("--")),
 }
 
 
@@ -320,10 +347,11 @@ def evaluate_checkpoint(run_dir: Path, face_threshold: float, baby_threshold: fl
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root_dir", required=True, type=Path)
-    parser.add_argument("--run_prefix", default="yaw_lambda_20ep")
+    parser.add_argument("--run_prefix", default="yaw_lambda_profile_100ep")
     parser.add_argument("--values", nargs="+", type=float, default=list(VALUES))
     parser.add_argument("--seeds", nargs="+", type=int, default=[42])
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--patience", type=int, default=40)
     parser.add_argument("--face_threshold", type=float, default=0.01)
     parser.add_argument("--baby_threshold", type=float, default=0.5)
     parser.add_argument("--nms_iou", type=float, default=0.3)
@@ -339,8 +367,8 @@ def parse_args():
             parser.error(f"{token} is controlled by this ablation script")
     if not args.root_dir.is_dir() and not args.dry_run:
         parser.error(f"Dataset directory does not exist: {args.root_dir}")
-    if args.epochs < 1 or any(v < 0 for v in args.values):
-        parser.error("Epochs must be positive and weights non-negative")
+    if args.epochs < 1 or args.patience < 1 or any(v < 0 for v in args.values):
+        parser.error("Epochs/patience must be positive and weights non-negative")
     if len(set(args.values)) != len(args.values):
         parser.error("Duplicate lambda values")
     if args.eval_only and args.retry_incomplete:
@@ -362,10 +390,9 @@ def main():
             command = [sys.executable, str(ROOT / "main.py"),
                        "--root_dir", str(args.root_dir.resolve()),
                        "--run_name", name, "--epochs", str(args.epochs),
-                       "--patience", str(args.epochs+1), "--seed", str(seed),
-                       "--lambda_cls", str(value), "--skip_compile",
-                       "--skip_inference", "--skip_val_map",
-                       "--show_every_epoch", str(args.epochs+1), *extra]
+                       "--patience", str(args.patience), "--seed", str(seed),
+                       "--lambda_cls", str(value), "--skip_inference",
+                       "--split", "val", *FIXED_TRAIN_ARGS, *extra]
             print(" ".join(command), flush=True)
             if args.dry_run:
                 continue

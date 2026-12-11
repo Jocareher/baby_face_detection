@@ -1,6 +1,6 @@
 """Train and evaluate a short validation-only yaw-loss weight ablation.
 
-Default sweep: lambda_cls = 0, 0.01, 0.1, 0.5, 1.0; 100 epochs each,
+Default sweep: lambda_cls = 0, 0.01, 0.1, 0.5, 1.0; 20 epochs each,
 with patience 40. All other loss weights are fixed at 1.0. The remaining
 settings match the supplied lambda_obb_8 configuration, including a hard
 negative ratio of 5. The 1.0 run is a same-budget control. Only the validation
@@ -11,7 +11,7 @@ the face-only NMS diagnostics are also retained in the per-run JSON/CSV.
 Example:
     python benchmark/yaw_lambda_ablation.py \
         --root_dir /path/to/obbabyface_v2 \
-        --run_prefix yaw_lambda_profile_100ep --retry-incomplete
+        --run_prefix yaw_lambda_profile_20ep --retry-incomplete
 
 Unknown arguments are forwarded to main.py, except profile-controlled flags.
 Use --dry-run to inspect every command without training.
@@ -347,10 +347,10 @@ def evaluate_checkpoint(run_dir: Path, face_threshold: float, baby_threshold: fl
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root_dir", required=True, type=Path)
-    parser.add_argument("--run_prefix", default="yaw_lambda_profile_100ep")
+    parser.add_argument("--run_prefix", default="yaw_lambda_profile_20ep")
     parser.add_argument("--values", nargs="+", type=float, default=list(VALUES))
     parser.add_argument("--seeds", nargs="+", type=int, default=[42])
-    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--patience", type=int, default=40)
     parser.add_argument("--face_threshold", type=float, default=0.01)
     parser.add_argument("--baby_threshold", type=float, default=0.5)

@@ -373,6 +373,10 @@ def parse_args():
                         help="Splits to evaluate after training (default: val test).")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--eval-only", action="store_true")
+    parser.add_argument("--skip-compile", action="store_true",
+                        help="Do not use torch.compile/Triton during training.")
+    parser.add_argument("--skip-val-map", action="store_true",
+                        help="Skip per-epoch validation mAP; validation loss still selects the checkpoint.")
     parser.add_argument("--retry-incomplete", action="store_true",
                         help="Archive an unfinished run directory, then retrain it.")
     args, extra = parser.parse_known_args()
@@ -440,7 +444,10 @@ def main():
                        "--run_name", name, "--epochs", str(args.epochs),
                        "--patience", str(args.patience), "--seed", str(seed),
                        "--lambda_cls", str(value), "--skip_inference",
-                       "--split", "val", *FIXED_TRAIN_ARGS, *extra]
+                       "--split", "val", *FIXED_TRAIN_ARGS,
+                       *(["--skip_compile"] if args.skip_compile else []),
+                       *(["--skip_val_map"] if args.skip_val_map else []),
+                       *extra]
             print(" ".join(command), flush=True)
             if args.dry_run:
                 continue

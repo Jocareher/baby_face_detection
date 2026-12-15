@@ -351,7 +351,7 @@ def main():
     p95 = ordered[min(len(ordered) - 1, int(0.95 * len(ordered)))]
     result = {
         "model": args.model,
-        "external_script": str(args.script.resolve()),
+        "external_script": str(args.script.resolve()) if args.script else None,
         "device": device,
         "torch_cuda_available": torch.cuda.is_available() if torch is not None else None,
         "gpu": torch.cuda.get_device_name(0) if torch is not None and torch.cuda.is_available() else None,

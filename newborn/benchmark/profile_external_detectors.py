@@ -58,7 +58,7 @@ def model_devices(model):
     return set()
 
 
-def pcn_adapter(m, requested_device):
+def pcn_adapter(m, requested_device, score):
     import cv2
     import torch
     nets = m.load_model()
@@ -77,7 +77,8 @@ def pcn_adapter(m, requested_device):
         image = cv2.imread(str(path))
         if image is None:
             raise ValueError(f"Cannot read {path}")
-        return m.pcn_detect(image, nets)
+        detections = m.pcn_detect(image, nets)
+        return [d for d in detections if float(d.score) >= score]
 
     devices = model_devices(nets)
     return run, count_params(nets), ", ".join(sorted(devices)) or "unknown"
@@ -331,7 +332,7 @@ def main():
         parser.error("--script is required for this model")
     module = load_script(args.script.resolve()) if args.model in external else None
     adapters = {
-        "pcn": lambda: pcn_adapter(module, args.pcn_device),
+        "pcn": lambda: pcn_adapter(module, args.pcn_device, args.score),
         "mogface": lambda: mogface_adapter(module, args.config, args.weights, args.score),
         "tinaface": lambda: tinaface_adapter(module, args.config),
         "yoloface": lambda: yoloface_adapter(module, args.weights, args.score),

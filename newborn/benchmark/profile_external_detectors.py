@@ -10,6 +10,7 @@ block (including MogFace's optional ONNX export) is not executed.
 from __future__ import annotations
 
 import argparse
+import importlib
 import importlib.util
 import json
 import statistics
@@ -57,9 +58,20 @@ def model_devices(model):
     return set()
 
 
-def pcn_adapter(m):
+def pcn_adapter(m, requested_device):
     import cv2
+    import torch
     nets = m.load_model()
+    device = torch.device(requested_device)
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA was requested for PCN but PyTorch cannot access it")
+        nets = tuple(net.to(device).eval() for net in nets)
+        # Upstream set_input() always creates a CPU FloatTensor. It is looked
+        # up from pcn_detect's module at call time, so replace it for this run.
+        pcn_module = importlib.import_module(m.pcn_detect.__module__)
+        cpu_set_input = pcn_module.set_input
+        pcn_module.set_input = lambda image: cpu_set_input(image).to(device)
 
     def run(path):
         image = cv2.imread(str(path))
@@ -294,6 +306,8 @@ def main():
     parser.add_argument("--backbone", default="densenet121")
     parser.add_argument("--out-channel", type=int, default=128)
     parser.add_argument("--score", type=float, default=0.5)
+    parser.add_argument("--pcn-device", choices=("cpu", "cuda"), default="cpu",
+                        help="PCN only; CUDA is an experimental port of the CPU-oriented upstream pipeline")
     parser.add_argument("--baby-thres", type=float, default=0.5,
                         help="NewBORN baby gate")
     parser.add_argument("--class-thres", type=float, default=0.6,
@@ -317,7 +331,7 @@ def main():
         parser.error("--script is required for this model")
     module = load_script(args.script.resolve()) if args.model in external else None
     adapters = {
-        "pcn": lambda: pcn_adapter(module),
+        "pcn": lambda: pcn_adapter(module, args.pcn_device),
         "mogface": lambda: mogface_adapter(module, args.config, args.weights, args.score),
         "tinaface": lambda: tinaface_adapter(module, args.config),
         "yoloface": lambda: yoloface_adapter(module, args.weights, args.score),
